@@ -1,6 +1,6 @@
 // Аудио: микрофон (стрим для Live и запись фразы), проигрывание ответа модели, TTS.
 
-import { bytesToBase64, base64ToBytes, log } from './util.js?v=202612301618';
+import { bytesToBase64, base64ToBytes, log } from './util.js?v=202612310053';
 
 const IN_RATE = 16000;
 const OUT_RATE = 24000;
@@ -152,7 +152,7 @@ export class Microphone {
         if (peak > LOUD) { this.loudFrames++; this.lastLoudAt = now; }
         const pcm = floatToPCM16(downsample(data, ac.sampleRate));
         if (this.recording) this.recording.push(pcm);
-        if (!this.muted && this.onChunk) this.onChunk(bytesToBase64(new Uint8Array(pcm.buffer)));
+        this.onChunk?.(bytesToBase64(new Uint8Array(pcm.buffer)), this.muted);
       };
       // Глушим выход процессора, иначе микрофон уйдёт в динамик.
       const silent = ac.createGain();
@@ -229,6 +229,17 @@ export class Player {
     this.unmuteTimer = null;
     this.generation = 0;
     this.sources = new Set();   // запущенные куски — их нужно уметь оборвать
+    this.env = [];              // когда динамик говорит громко: { t, loud } каждые 20 мс
+  }
+
+  /// Должен ли микрофон прямо сейчас слышать динамик: 1 — тот громко говорит уже
+  /// треть секунды (какой бы ни была задержка звука), 0 — у него пауза, -1 — договорил.
+  echo() {
+    const now = ctx?.currentTime || 0;
+    if (now > this.head + 0.15) return -1;
+    while (this.env.length && this.env[0].t < now - 1) this.env.shift();
+    const w = this.env.filter(e => e.t > now - 0.35 && e.t <= now);
+    return w.length >= 14 && w.filter(e => e.loud).length >= w.length * 0.8 ? 1 : 0;
   }
 
   enqueue(base64) {
@@ -248,6 +259,11 @@ export class Player {
     const now = ac.currentTime;
     if (this.head < now) this.head = now + 0.06;
     src.start(this.head);
+    for (let i = 0; i + 480 <= ch.length; i += 480) {
+      let sum = 0;
+      for (let k = i; k < i + 480; k++) sum += ch[k] * ch[k];
+      this.env.push({ t: this.head + i / OUT_RATE, loud: sum / 480 > 0.0004 });
+    }
     this.head += buf.duration;
 
     const gen = this.generation;
@@ -272,6 +288,7 @@ export class Player {
       try { src.onended = null; src.stop(); } catch {}
     }
     this.sources.clear();
+    this.env = [];
     this.pending = 0;
     this.head = ctx ? ctx.currentTime : 0;
     this._setSpeaking(false);
@@ -315,21 +332,29 @@ export const speaker = {
   onSpeakingChange: null,
   speaking: false,
 
-  speak(text, lang, rate = 0.95) {
-    if (!('speechSynthesis' in window) || !text) return;
+  speak(text, lang, rate) { this.speakAll([{ text, lang }], rate); },
+
+  /// Несколько реплик подряд, каждая своим языком; «говорю» — от первой до последней.
+  speakAll(list, rate = 0.95) {
+    list = list.filter(x => x.text);
+    if (!('speechSynthesis' in window) || !list.length) return;
     this.stop();
     if (!micInUse) setAudioMode(false);
-    const u = new SpeechSynthesisUtterance(text);
-    u.lang = lang;
-    u.rate = rate;
-    const voices = speechSynthesis.getVoices().filter(v => v.lang?.replace('_', '-').startsWith(lang.slice(0, 2)));
-    const best = voices.find(v => /enhanced|premium|siri/i.test(v.name)) || voices[0];
-    if (best) u.voice = best;
     let started = false;
     const done = () => this._set(false);
-    u.onstart = () => { started = true; this._set(true); };
-    u.onend = done;
-    u.onerror = (e) => { log(`озвучка: ошибка ${e.error || ''}`); done(); };
+    const queue = list.map(({ text, lang }, i) => {
+      const u = new SpeechSynthesisUtterance(text), last = i === list.length - 1;
+      u.lang = lang;
+      u.rate = rate;
+      const voices = speechSynthesis.getVoices().filter(v => v.lang?.replace('_', '-').startsWith(lang.slice(0, 2)));
+      const best = voices.find(v => /enhanced|premium|siri/i.test(v.name)) || voices[0];
+      if (best) u.voice = best;
+      u.onstart = () => { started = true; this._set(true); };
+      u.onend = () => { if (last) done(); };
+      u.onerror = (e) => { log(`озвучка: ошибка ${e.error || ''}`); if (last) done(); };
+      return u;
+    });
+    const text = list.map(x => x.text).join(' ');
     // Страховка: на iOS onend изредка не приходит, и микрофон остался бы
     // заглушённым навсегда. ~14 знаков в секунду при rate 0.95, плюс запас.
     clearTimeout(this._guard);
@@ -337,7 +362,7 @@ export const speaker = {
       if (!started) log('озвучка не началась — iOS ждёт нажатия');
       done();
     }, 2000 + (text.length / (14 * rate / 0.95)) * 1000);
-    speechSynthesis.speak(u);
+    for (const u of queue) speechSynthesis.speak(u);
   },
 
   stop() {

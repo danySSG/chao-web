@@ -16,6 +16,11 @@ export const SCEN = {
   love: ['f1', 'f2', 'f3', 'f4', 'f5', 'f6', 'f7', 'f8', 'f9', 'f10'],
   hot: ['c15', 'c2', 'e8', 'd8', 'e1', 'e2', 'c11', 'e9', 'e6', 'a2', 'c12'],
   meta: ['c15', 'c9', 'c6', 'c10', 'c8', 'c13', 'c7', 'c4', 'c11', 'c12', 'c16', 'c3'],
+  voice: ['g5', 'g1', 'g6', 'g3', 'g7', 'g2', 'g8', 'g4'],
+  short: ['j5', 'j9', 'j1', 'j6', 'j2', 'j7', 'j3', 'j8', 'j4', 'j10'],
+  touchy: ['h1', 'h10', 'h2', 'h3', 'h4', 'h5', 'h9', 'h6', 'h7', 'h8'],
+  mixed: ['i4', 'i8', 'i5', 'i1', 'i6', 'i2', 'i7', 'i3'],
+  long: ['l1', 'l2'],
   viet: ['b1', 'b2', 'b3', 'b4', 'b5', 'b8', 'b7', 'b6'],
 };
 const JUDGE_MODELS = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
@@ -70,7 +75,7 @@ async function scenario(mod, name, k) {
   for (const id of SCEN[name]) {
     const from = s.turns.length; s.tag = id;
     const r = await s.speak(street(concat([noise(12800), utterance(id)]), id), (el, sp) =>
-      (el > sp && s.turns.length > from && !s.speaking && Date.now() - s.lastMsg > 1500) || el > sp + 9000);
+      (el > sp && s.turns.length > from && !s.speaking && Date.now() - s.lastMsg > 1500) || (el > sp + 9000 && !s.speaking) || el > sp + 30000);
     const mine = s.turns.slice(from);
     rows.push({ id, late: 0, src: PIECES[id].text, heard: mine.map(x => x.t).join(' | '), out: mine.map(x => x.tr).join(' | '), lat: r.lat, re: mine.some(x => x.re) });
   }

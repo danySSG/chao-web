@@ -42,7 +42,7 @@ async function gemTts(p) {
 }
 function macSay(p) {
   const wav = path.join(os.tmpdir(), `chao-tts-${process.pid}.wav`);
-  execFileSync('say', ['-v', p.lang === 'vi' ? 'Linh' : 'Milena', '--file-format=WAVE', '--data-format=LEI16@16000', '-o', wav, p.text]);
+  execFileSync('say', ['-v', p.lang === 'vi' ? 'Linh' : p.lang === 'en' ? 'Samantha' : 'Milena', '--file-format=WAVE', '--data-format=LEI16@16000', '-o', wav, p.text]);
   const b = fs.readFileSync(wav); fs.rmSync(wav);
   let o = 12;
   while (o < b.length) { const id = b.toString('ascii', o, o + 4), sz = b.readUInt32LE(o + 4); if (id === 'data') { o += 8; break; } o += 8 + sz; }

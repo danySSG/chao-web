@@ -1,12 +1,12 @@
 // Chào! — веб-версия. Диалог (живой перевод, запись, текст), фото, история, настройки.
 
-import { store } from './store.js?v=202612301618';
-import { gemini, LiveSession, notATranslation } from './gemini.js?v=202612301618';
-import { Microphone, Player, speaker, wavFromPCM16, compressImage, audioContext, keepAudioRunning } from './audio.js?v=202612301618';
-import { log, toast, bytesToBase64, isMostlyCyrillic, fmtDate, plural, haptic } from './util.js?v=202612301618';
-import { iconSVG, renderIcons } from './icons.js?v=202612301618';
-import { PHRASES, EXPLAIN } from './phrases.js?v=202612301618';
-import { studioIllustration, shareIllustration, addHomeIllustration, androidInstallIllustration, featuresIllustration } from './illustrations.js?v=202612301618';
+import { store } from './store.js?v=202612310053';
+import { gemini, LiveSession, notATranslation } from './gemini.js?v=202612310053';
+import { Microphone, Player, speaker, wavFromPCM16, compressImage, audioContext, keepAudioRunning } from './audio.js?v=202612310053';
+import { log, toast, bytesToBase64, isMostlyCyrillic, fmtDate, plural, haptic } from './util.js?v=202612310053';
+import { iconSVG, renderIcons } from './icons.js?v=202612310053';
+import { PHRASES, EXPLAIN } from './phrases.js?v=202612310053';
+import { studioIllustration, shareIllustration, addHomeIllustration, androidInstallIllustration, featuresIllustration } from './illustrations.js?v=202612310053';
 
 // Копия на GitHub Pages — старый вход: учёт установок и обещания о приватности
 // там не действуют. Ведём на рабочий адрес (раньше это делал скрипт в <head>,
@@ -14,7 +14,7 @@ import { studioIllustration, shareIllustration, addHomeIllustration, androidInst
 if (location.hostname.endsWith('github.io')) location.replace('https://chao.svoivietnam.com/');
 
 const $ = (id) => document.getElementById(id);
-const VERSION = '202612301618';
+const VERSION = '202612310053';
 
 let deferredInstall = null;
 addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); deferredInstall = e; });
@@ -694,7 +694,15 @@ function switchTab(name) {
 
 // ------------------------------------------------------------------ диалог
 
-function addMessage(msg) {
+/// before — встать перед последней репликой: сказано раньше, а разобрано позже.
+function addMessage(msg, before = false) {
+  if (before) {
+    messages.splice(-1, 0, msg);
+    store.setCurrent(messages.filter(m => !m.failed));
+    renderFeed();
+    $('feed').scrollTop = $('feed').scrollHeight;
+    return;
+  }
   messages.push(msg);
   // Карточки неудач живут только до перезагрузки: повторить их всё равно нельзя,
   // запись хранится в памяти.
@@ -1026,7 +1034,7 @@ async function toggleLive() {
     micInfo: () => mic.info(),
   });
   live.start();
-  mic.onChunk = (b64) => live?.sendAudio(b64);
+  mic.onChunk = (b64, muted) => (muted ? live?.overhear(b64, player.echo()) : live?.sendAudio(b64));
 
   liveOn = true;
   keepAudioRunning(true);
@@ -1176,7 +1184,11 @@ function refreshMicMute() {
   // Ровно на переходе «начали глушить» сообщаем серверу, что поток прервался:
   // под мьютом чанки выбрасываются, и без этого признака хвост речи склеится
   // с началом следующей реплики.
-  if (!wasMuted && mic.muted && liveOn) live?.endAudioStream();
+  // Звучит перевод самой волны — услышанное за это время не теряем: собеседник
+  // часто отвечает, не дослушав (см. Overheard).
+  if (!wasMuted && mic.muted && liveOn) { if (ttsSpeaking || typingPause) live?.endAudioStream(); else live?.pause(); }
+  else if (mic.muted && (ttsSpeaking || typingPause)) live?.endAudioStream();
+  else if (wasMuted && !mic.muted && liveOn) live?.resume();
   renderLive();
 }
 
@@ -1249,39 +1261,64 @@ function handleSilentTurn(transcript, pcm) {
 /// Реплика волны ещё раз, обычным переводом: по записи, если она есть (в шуме она
 /// слышит заметно точнее живой модели), иначе по распознанному тексту.
 let repairs = Promise.resolve();
-function repairTurn(transcript, pcm) {
+/// unsure — слов никто не слышал, может быть и шум; spare — перевод живой модели про
+/// запас; voice — что в это время говорил динамик. Отвечает, нашлась ли речь.
+/// mute — вслух уже прозвучало, нужен только текст; missed — язык уже переведённого: ищем только ответ второго человека на другом языке.
+function repairTurn(transcript, pcm, opts = {}) {
   // По одной: две реплики сразу легли бы в ленту как попало и заговорили хором
-  repairs = repairs.then(() => doRepair(transcript, pcm));
+  repairs = repairs.then(() => doRepair(transcript, pcm, opts));
   return repairs;
 }
 
-async function doRepair(transcript, pcm) {
-  const again = () => (pcm
-    ? gemini.translateAudio(bytesToBase64(wavFromPCM16(pcm)), contextSnippet(), 'again')
-    : gemini.translateText(transcript, contextSnippet()));
+async function doRepair(transcript, pcm, { unsure, spare, voice, missed, mute }) {
+  const again = async () => (pcm
+    ? gemini.translateTurns(bytesToBase64(wavFromPCM16(pcm)), contextSnippet(), voice)
+    : [await gemini.translateText(transcript, contextSnippet())].filter(r => r?.translation?.trim()));
   const fail = (why) => {
     log(`волна: повторный перевод не удался — ${why}`);
     addFailure(transcript ? `Не удалось перевести: «${transcript.length > 90 ? transcript.slice(0, 90) + '…' : transcript}»` : 'Не удалось перевести реплику.',
       again, 'Повторить перевод');
   };
-  liveActivity();
-  showTyping(true);
+  // Шум — не повод держать экран включённым и рисовать «печатает…»
+  if (!unsure && !missed) { liveActivity(); showTyping(true); }
   const asked = Date.now();
+  let list = [], earlier = false;
   try {
-    const r = await again();
-    const translation = (r.translation || '').trim();
-    if (!translation) { fail('пустой ответ'); return; }
-    addMessage({ id: crypto.randomUUID(), ts: Date.now(), sourceLanguage: r.sourceLanguage, transcript: r.transcript || transcript, translation, via: 'text' });
-    // В волне вслух звучат обе стороны — иначе повтор выглядит как молчание. Но
-    // опоздавший голос приняли бы за ответ на новую фразу: тогда — только в ленте.
-    if (liveOn && (Date.now() - asked > 6000 || liveUi.heard)) log('волна: повторный перевод опоздал — показываю молча');
-    else if (liveOn || r.sourceLanguage === 'ru') speaker.speak(translation, r.sourceLanguage === 'ru' ? 'vi-VN' : 'ru-RU');
+    list = await again();
+    if (missed) {
+      // Второй говорил раньше того, кого перевели сразу: ему уже ответили, вслух поздно
+      earlier = list.length > 1 && (list[0].sourceLanguage === 'ru') !== (missed === 'ru') && messages.at(-1)?.transcript === transcript;
+      list = list.filter(r => (r.sourceLanguage === 'ru') !== (missed === 'ru'));
+      if (!list.length) return false;
+      log('волна: в той же записи был ответ второго человека');
+    }
+    if (!list.length && transcript && !spare?.text) { fail('пустой ответ'); return false; }
   } catch (e) {
+    if (unsure || missed) { log(`волна: проверить запись не удалось — ${e.message}`); return false; }
     // Раньше в ленту молча ложился оригинал под видом перевода.
-    fail(e.message);
+    if (!spare?.text) { fail(e.message); return false; }
+    log(`волна: повторный перевод не удался — ${e.message}, беру перевод живой модели`);
   } finally {
     showTyping(false);
   }
+  if (!list.length && spare?.text) {
+    // Живая модель разобрала только одного — второго можно перевести с карточки
+    addFailure('В этой реплике, похоже, говорили двое, а разобрал я одного.', again, 'Перевести запись ещё раз');
+    list = [{ transcript: spare.heard, translation: spare.text, sourceLanguage: isMostlyCyrillic(spare.text) ? 'vi' : 'ru' }];
+  }
+  if (!list.length) { log('волна: речи в записи нет'); return false; }
+  liveActivity();
+  if (list.length > 1) log(`волна: в записи говорили по очереди, реплик ${list.length}`);
+  for (const r of list) addMessage({ id: crypto.randomUUID(), ts: Date.now(), sourceLanguage: r.sourceLanguage, transcript: r.transcript || transcript, translation: r.translation.trim(), via: 'text' }, earlier);
+  if (earlier) return true;
+  // В волне вслух звучат обе стороны — иначе повтор выглядит как молчание. Но
+  // опоздавший голос приняли бы за ответ на новую фразу: тогда — только в ленте.
+  if (mute) return true;
+  for (let i = 0; i < 60 && modelSpeaking; i++) await new Promise(r => setTimeout(r, 100));   // не поверх волны
+  const aloud = list.filter(r => liveOn || r.sourceLanguage === 'ru').map(r => ({ text: r.translation.trim(), lang: r.sourceLanguage === 'ru' ? 'vi-VN' : 'ru-RU' }));
+  if (liveOn && (modelSpeaking || Date.now() - asked > (missed ? 9000 : 6000) || liveUi.heard)) log('волна: повторный перевод опоздал — показываю молча');
+  else speaker.speakAll(aloud);
+  return true;
 }
 
 // --- запись фразы (обычный режим)
@@ -1385,15 +1422,16 @@ async function translateAndAdd(fn, retry, retryLabel, detail) {
   const cancelled = new Promise(r => { cancel = r; });
   const slowTimer = setTimeout(() => setStatus('модель думает дольше обычного…', 'busy', 'Отмена', () => cancel('cancel')), 6000);
   try {
-    const r = await Promise.race([fn(), cancelled]);
-    if (r === 'cancel') {
+    const got = await Promise.race([fn(), cancelled]);
+    if (got === 'cancel') {
       log('перевод отменён');
       // Запись или текст остаются — повторить можно с карточки
       addFailure('Перевод отменён.', retry, retryLabel, detail);
       idleStatus();
       return;
     }
-    const translation = (r.translation || '').trim();
+    // Повтор реплики волны возвращает список: в записи могли говорить двое
+    const [r, ...rest] = [].concat(got || []), translation = (r?.translation || '').trim();
     if (!translation) {
       // Пустой перевод — тоже неудача: пустой пузырь в ленте ничем не лучше молчания.
       log('перевод пустой — показываю как неудачу');
@@ -1401,6 +1439,7 @@ async function translateAndAdd(fn, retry, retryLabel, detail) {
     } else {
       const message = { id: crypto.randomUUID(), ts: Date.now(), sourceLanguage: r.sourceLanguage, transcript: r.transcript, translation };
       addMessage(message);
+      for (const x of rest) addMessage({ id: crypto.randomUUID(), ts: Date.now(), sourceLanguage: x.sourceLanguage, transcript: x.transcript, translation: x.translation.trim() });
       // Сказанное — озвучиваем. Набранное — показываем крупно и молча: текст
       // пишут, когда вслух неудобно (зал, ночь, личное); «Озвучить» на экране.
       // Вставленный вьетнамский (сообщение из Zalo) просто ложится в ленту.

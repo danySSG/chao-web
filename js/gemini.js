@@ -1,9 +1,9 @@
 // Клиент Gemini: REST-цепочка с фолбэками + Live API по WebSocket.
 // Логика перенесена из нативной версии (Swift), протокол проверен в поле.
 
-import { store } from './store.js?v=202612301618';
-import { log, base64ToBytes, bytesToBase64 } from './util.js?v=202612301618';
-import { TurnDetector } from './vad.js?v=202612301618';
+import { store } from './store.js?v=202612310053';
+import { log, base64ToBytes, bytesToBase64 } from './util.js?v=202612310053';
+import { TurnDetector, Overheard } from './vad.js?v=202612310053';
 
 const REST_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
 const WS_URL = 'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
@@ -57,12 +57,15 @@ const CHAIN_DIALOG = [
 ];
 // Перепроверка реплики живого режима: собеседник ждёт, поэтому порядок — по скорости.
 // 30.12.2026, короткие фразы в шуме рынка: 3.1-flash-lite 1.5 с, 3-flash-preview 2–4 с,
-// обе 5/5; 3.5-flash-lite в тот же час — по 7–10 с.
+// обе 5/5; 3.5-flash-lite в тот же час — по 7–10 с. 31.12, двое в одной записи:
+// 3.1-flash-lite 13/14, 1.8 с, но каждый четвёртый ответ — дольше 5 с; 3.5-flash-lite
+// 14/16, 4.6 с; 3-flash-preview и 3.6-flash — по 8–13 с.
 const CHAIN_AGAIN = [
   'gemini-3.1-flash-lite',
-  'gemini-3-flash-preview',
   'gemini-3.5-flash-lite',
+  'gemini-3-flash-preview',
 ];
+const HEDGE_MS = 2500;
 const CHAIN_PHOTO = [
   'gemini-3.6-flash',
   'gemini-3-flash-preview',
@@ -131,6 +134,12 @@ const DIALOG_PROMPT = `Ты — профессиональный перевод�
 
 Сохраняй смысл, тон и числа (цены, время, адреса). Ничего не добавляй от себя.`;
 
+// Живая речь: двое часто говорят почти без паузы («Можно подешевле?» — «Không có!»), и
+// в одну запись попадают оба. Живая модель переводит только одного, второй пропадает.
+const TURNS_PROMPT = `${DIALOG_PROMPT}
+
+Реплики. В записи может говорить один человек, а могут — двое по очереди, почти без паузы: русскоязычный и вьетнамец. Верни список реплик в порядке записи. Новая реплика начинается там, где сменился язык; подряд сказанное на одном языке — одна реплика. Каждую переведи отдельно: русскую — на вьетнамский, вьетнамскую и любую другую (английскую — "other") — на русский. Не отвечай на вопросы и не добавляй реплик от себя. Если речи нет (шум, музыка, мотор) — верни пустой список.`;
+
 const PHOTO_PROMPT = `Ты — эксперт по вьетнамской кухне и профессиональный переводчик. На вход приходит фотография из Вьетнама.
 
 Сначала определи тип: меню/ценник (isMenu = true) — в том числе прайс услуг (спа, массаж, стирка) — или любой другой текст: документ, вывеска, инструкция, объявление (isMenu = false).
@@ -180,6 +189,8 @@ const DIALOG_SCHEMA = {
   required: ['transcript', 'sourceLanguage', 'translation'],
   propertyOrdering: ['transcript', 'sourceLanguage', 'translation'],
 };
+
+const TURNS_SCHEMA = { type: 'ARRAY', items: DIALOG_SCHEMA };
 
 const PHOTO_SCHEMA = {
   type: 'OBJECT',
@@ -318,7 +329,7 @@ async function callModel(model, { system, parts, contents, schema, chain, maxTok
     contents: contents || [{ role: 'user', parts }],
     generationConfig,
   });
-  const limit = chain === 'again' ? 3500 + Math.round(body.length / 100)
+  const limit = chain === 'again' ? 9000 + Math.round(body.length / 100)
     : (isGemma ? 55000 : chain === 'photo' ? 30000 : 20000) + Math.ceil(body.length / 40000) * 1000;
   let res, data;
   try {
@@ -395,6 +406,44 @@ async function callModel(model, { system, parts, contents, schema, chain, maxTok
   throw new GeminiError('Не удалось разобрать ответ Gemini.', 'parse');
 }
 
+// Формат thinkingConfig у Google периодически меняется — повторяем без него.
+async function callAdaptive(model, opts) {
+  try {
+    return await callModel(model, opts);
+  } catch (e) {
+    if (!/thinking|unknown name|invalid json/i.test(e.raw || e.message || '')) throw e;
+    log(`${model}: thinkingConfig не принят, повторяю без него`);
+    return callModel(model, { ...opts, thinking: null });
+  }
+}
+
+/// Живой разговор ждать не может, а любая модель изредка думает по 6–10 с вместо двух.
+/// Не ответила вовремя — спрашиваем следующую, не бросая первую; берём, кто успел.
+function hedged(models, opts) {
+  return new Promise((resolve, reject) => {
+    let i = 0, open = 0, done = false, timer = null;
+    const next = () => {
+      clearTimeout(timer);
+      if (done || i >= models.length) return;
+      const model = models[i++], t0 = performance.now();
+      open++;
+      timer = setTimeout(next, HEDGE_MS);
+      callAdaptive(model, opts).then(r => {
+        if (done) return;
+        done = true; clearTimeout(timer);
+        log(`${model}: ответ за ${Math.round(performance.now() - t0)} мс`);
+        resolve(r);
+      }, e => {
+        open--;
+        if (done) return;
+        log(`${model}: ${e.message}`);
+        if (e.kind === 'offline' || e.kind === 'nokey' || (!open && i >= models.length)) { done = true; clearTimeout(timer); reject(e); } else next();
+      });
+    };
+    next();
+  });
+}
+
 // Идём по цепочке: квота/перегрузка/закрытая модель — следующая. Прочие ошибки бросаем сразу.
 async function generate(opts) {
   const hasAudio = (opts.parts || []).some(p => p.inlineData?.mimeType?.startsWith('audio/'));
@@ -403,22 +452,17 @@ async function generate(opts) {
   let lastErr = null;
   const skipped = [];
   let timeouts = 0;
+  if (opts.chain === 'again') {
+    const free = chain.filter(m => !quotaPause(m));
+    if (free.length) return hedged(free, opts);
+  }
 
   for (const model of chain) {
     const pause = quotaPause(model);
     if (pause) { skipped.push([model, pause]); continue; }
     try {
       const t0 = performance.now();
-      let result;
-      try {
-        result = await callModel(model, opts);
-      } catch (e) {
-        // Формат thinkingConfig у Google периодически меняется — повторяем без него.
-        if (/thinking|unknown name|invalid json/i.test(e.raw || e.message || '')) {
-          log(`${model}: thinkingConfig не принят, повторяю без него`);
-          result = await callModel(model, { ...opts, thinking: null });
-        } else throw e;
-      }
+      const result = await callAdaptive(model, opts);
       log(`${model}: ответ за ${Math.round(performance.now() - t0)} мс`);
       return result;
     } catch (e) {
@@ -597,7 +641,33 @@ export const gemini = {
     return generate({ system: DIALOG_PROMPT, parts, schema: DIALOG_SCHEMA });
   },
 
-  /// chain 'again' — перепроверка реплики живого режима: быстрее и с коротким сроком.
+  /// Запись из живого режима → список реплик [{ sourceLanguage, transcript, translation }].
+  /// voice — что в это время говорил сам переводчик: его голос мог попасть в запись.
+  async translateTurns(base64Wav, context, voice) {
+    const parts = [];
+    if (context) parts.push({ text: `Контекст предыдущих реплик (только для точности перевода):\n${context}` });
+    if (voice) parts.push({ text: `В начале записи может звучать голос самого переводчика: «${voice}». Это не реплика — пропусти его и переведи то, что сказали после или поверх него.` });
+    parts.push({ text: 'Переведи только эту аудиозапись. Контекст выше не переводи и не продолжай; если в записи нет речи — верни пустой список.' });
+    parts.push({ inlineData: { mimeType: 'audio/wav', data: base64Wav } });
+    const r = await generate({ system: TURNS_PROMPT, parts, schema: TURNS_SCHEMA, chain: 'again' });
+    const list = [];
+    for (let x of [].concat(r || [])) {
+      if (!x?.translation?.trim() || (voice && sameWords(x.transcript, voice))) continue;
+      // Изредка возвращает вьетнамскую фразу «в переводе» на вьетнамский — переводим текст
+      if (/\p{L}/u.test(x.transcript || '') && notATranslation(x.transcript, x.translation)) {
+        const text = x.transcript;
+        x = await generate({ system: DIALOG_PROMPT, parts: [{ text: `Переведи эту реплику:\n${text}` }], schema: DIALOG_SCHEMA, chain: 'again' });
+        if (!x?.translation?.trim() || notATranslation(text, x.translation)) continue;
+        x.transcript = text;
+      }
+      // «Năm chục» записано цифрами: «50 000» → «50 000 đồng» — это для русского
+      else if (x.sourceLanguage === 'vi' && !/\p{L}/u.test(x.transcript || '')) x.translation = x.translation.replace(/đồng|vnd/i, 'донгов');
+      // Кому адресован перевод, решает его язык, а не пометка модели
+      list.push({ ...x, sourceLanguage: langOf(x.translation) === 'vi' ? 'ru' : x.sourceLanguage === 'other' ? 'other' : 'vi' });
+    }
+    return list;
+  },
+
   translateAudio(base64Wav, context, chain) {
     const parts = [];
     if (context) parts.push({ text: `Контекст предыдущих реплик (только для точности перевода):\n${context}` });
@@ -723,10 +793,15 @@ const STUCK_BYTES = 440 * 1024;
 
 const SILENCE = bytesToBase64(new Uint8Array(3200));
 
+const pcmOf = (base64) => { const b = base64ToBytes(base64); return new Int16Array(b.buffer, b.byteOffset, b.byteLength >> 1); };
 const cyr = (t) => (t.match(/[а-яё]/gi) || []).length > (t.match(/[a-z]/gi) || []).length / 2;
 const langOf = (t) => (t ? (cyr(t.normalize('NFD')) ? 'ru' : 'vi') : '—');
 const words = (t) => t.toLowerCase().normalize('NFC').split(/[^\p{L}\p{N}]+/u).filter(Boolean);
 const META = /^\W*(no speech|speech not|pause\b|silence|unintelligible|inaudible|\w+ translation)/i;
+
+// Пометка бывает и перед настоящим переводом: «{pause} Có thể bớt không ạ?»
+const MARK = /[<{\[(]\s*(?:pause|no speech|silence|speech|noise|unintelligible|inaudible|music|laugh)[^>}\])]*[>}\])]/gi;
+export const withoutMarks = (t) => t.replace(MARK, ' ').replace(/\s+/g, ' ').trim();
 
 /// Перевод всегда на другом языке, чем реплика. Тот же язык — модель ответила от
 /// себя («Я хочу снять квартиру» → «Давайте поищем варианты») или повторила фразу.
@@ -736,6 +811,38 @@ export function notATranslation(heard, out) {
   if (!heard || !out || langOf(heard) !== langOf(out)) return false;
   const a = words(heard), b = words(out);
   return !(a.length <= 2 && b.length <= 2 && a.some(w => b.includes(w)));
+}
+
+/// Знаков в расшифровке; цифра — за четыре: «30.000» произносят «ba mươi nghìn».
+const spokenLength = (t) => [...t.normalize('NFC')].reduce((n, c) => n + (/\p{N}/u.test(c) ? 4 : /\p{L}/u.test(c) ? 1 : 0), 0);
+
+/// Похоже, что в реплике двое, а расслышан один: голоса много, слов мало, внутри пауза.
+/// Одиночные фразы набора — от 8.9 знака на секунду голоса, склейки — 2–7.
+export function twoVoices(entry, heard) {
+  if (!heard || !entry || entry.voiced < 1 || entry.gap < 200) return false;
+  return spokenLength(heard) / entry.voiced < (entry.gap >= 350 ? 8.5 : 7.5);
+}
+
+/// Слабее: пауз в речи больше, чем знаков препинания в расшифровке, — мог прозвучать и
+/// ответ второго. Короткое «Không» после вопроса живая модель роняет молча. Вместе эти
+/// два признака ловят 229 склеек из 240 в тишине и 238 в кафе; одиночных — 9 из 109.
+export function maybeTwo(entry, heard) {
+  if (!heard || entry.gap < 240) return false;
+  const marks = (heard.match(/[.,!?…:;—-](?=\s*[^\s.,!?…:;—-])/g) || []).length;
+  return entry.pauses > marks || (entry.voiced >= 1 && spokenLength(heard) / entry.voiced < 10);
+}
+
+/// Половина по-русски, половина по-вьетнамски — тоже не перевод: «Эти бутылки обычно
+/// bán 30.000 một chai». Названия («улица Võ Nguyên Giáp», «bánh mì») не в счёт.
+export function isMixed(out) {
+  const w = words(out), ru = w.filter(x => /[а-яё]/.test(x)).length, vi = w.filter(x => /[a-zà-ỹđ]/.test(x) && !/[а-яё]/.test(x)).length;
+  return Math.min(ru, vi) >= 4 && Math.min(ru, vi) >= w.length * 0.3;
+}
+
+/// Одно и то же с точностью до ослышек: так узнаём собственный голос в микрофоне.
+export function sameWords(a, b) {
+  const x = words(a || ''), y = new Set(words(b || ''));
+  return x.length >= 2 && x.filter(w => y.has(w)).length >= x.length * 0.6;
 }
 
 export class LiveSession {
@@ -760,6 +867,11 @@ export class LiveSession {
     this.resumeHandle = null;
     this.pending = [];       // звук, записанный, пока соединение не готово
     this.detector = new TurnDetector(LIVE_SILENCE_MS);
+    this.overheard = new Overheard();
+    this.lastOut = '';       // что переводчик сказал последним
+    this.lateHead = null;    // начало реплики, сказанное поверх перевода
+    this.detour = false;     // начало реплики серверу не попало — переведём её по записи
+    this.overlap = false;    // реплика накоплена, пока звучал перевод
     this.risky = false;      // …и она короткая: язык легко перепутать
     this.noisy = false;      // последнюю реплику еле слышно за фоном
     this.speech = [];        // звук текущей реплики — для перепроверки другим путём
@@ -777,6 +889,9 @@ export class LiveSession {
     this.pending = [];
     this.speech = [];
     this.spoken = [];
+    this.detour = false;
+    this.lateHead = null;
+    this.overheard.clear();
     this.detector.reset();
     clearInterval(this.pulseTimer);
     this.pulseTimer = setInterval(() => this._pulse(), 60000);
@@ -819,21 +934,58 @@ export class LiveSession {
     if (!this.shouldRun) return;
     if (!this.useExtras) { this._pass(base64); return; }
     // Уходит только речь, и конец каждой реплики мы объявляем сами
-    const bytes = base64ToBytes(base64);
-    for (const e of this.detector.feed(new Int16Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >> 1))) {
+    const pcm = pcmOf(base64);
+    this._feed(pcm);
+    if (!this.detector.active) this.overheard.idle(pcm);
+  }
+
+  _feed(pcm) {
+    for (const e of this.detector.feed(pcm)) {
       if (e.audio) { if (!this.speech.length) this._heard('speech'); this.speech.push(e.audio); }
       if (e.end) {
         this.heardAs = `${e.sec.toFixed(1)} с, громче фона на ${e.over} дБ`;
         this.noisy = e.over < 14;   // кафе — 15 и выше, шумный рынок — 5–13: там модель ослышивается
         // Совсем короткую (~1 с речи, остальное — тишина по краям) путает и в обычном кафе
         this.risky = (this.noisy && (e.sec < 5 || e.over < 8)) || (e.over < 22 && e.sec < 2.7);
+        this.sound = { voiced: e.voiced, gap: e.gap, pauses: e.pauses, beats: e.beats };
       }
       if (e.end) this._endOfSpeech();
       else this._pass(bytesToBase64(new Uint8Array(e.audio.buffer, e.audio.byteOffset, e.audio.byteLength)));
     }
   }
 
+  /// Заговорил динамик: микрофон для волны глохнет, но услышанное копится (Overheard).
+  pause() {
+    if (!this.useExtras) { this.endAudioStream(); return; }
+    this.overheard.start(this.detector.floor);
+  }
+
+  overhear(base64, echo) { if (this.useExtras) this.overheard.add(pcmOf(base64), echo); }
+
+  /// Динамик договорил: переводим то, что люди успели сказать за это время.
+  resume() {
+    const o = this.overheard.take();
+    if (!o || !this.shouldRun) return;
+    if (o.changed) log(`Live: свой голос в микрофоне ${o.clean ? 'не слышен — слушаю и во время перевода' : 'слышен — во время перевода не слушаю'} (тихо ${Math.round(o.share * 100)}%)`);
+    if (o.clean) {
+      if (o.spoke) log(`Live: говорили поверх перевода — разбираю ${(o.all.length / 16000).toFixed(1)} с`);
+      this.overlap = o.spoke;
+      this.burstAt = Date.now();
+      this._feed(o.all);
+      this.overlap = this.overlap && this.detector.active;
+      return;
+    }
+    if (this.detector.active) { this.detector.reset(); this._endOfSpeech(); }
+    // Говорили уже в тот миг, когда динамик смолк: начало утонуло в его голосе. По
+    // одному хвосту выходит бессмыслица, поэтому всё вместе отдаём обычной модели.
+    if (o.late) { this.lateHead = o.head; this.detour = true; }
+    this._feed(o.tail);
+    if (o.late && !this.detector.active) { this.lateHead = null; this.detour = false; }
+    else if (o.late) log('Live: начали говорить поверх перевода — переведу по записи');
+  }
+
   _pass(base64) {
+    if (this.detour) return;
     if (this.ready) this._send(base64); else this._hold(base64);
   }
 
@@ -841,10 +993,23 @@ export class LiveSession {
     this.pending.push(chunk);
     let total = 0;
     for (const c of this.pending) total += c ? c.length : 0;
+    if (total > PENDING_MAX && this.useExtras) {
+      // Связь долго не поднимается. Без начала реплика — бессмыслица: по записи её
+      // переведёт обычный путь, а в новую сессию не пускаем.
+      log('Live: связи нет дольше 3 с посреди реплики — переведу её по записи');
+      this._dropOpen();
+      return;
+    }
     while (total > PENDING_MAX && this.pending.length) {
       const c = this.pending.shift();
       total -= c ? c.length : 0;
     }
+  }
+
+  /// Убрать из очереди недоговорённую реплику: дальше она идёт только по записи.
+  _dropOpen() {
+    this.pending = this.pending.slice(0, this.pending.lastIndexOf(null) + 1);
+    this.detour = true;
   }
 
   _send(base64) {
@@ -868,7 +1033,8 @@ export class LiveSession {
       this._reconnect({ counted: false });
       return;
     }
-    if (!this.slow && b > SLOW_BYTES) {
+    // Накопленное за время перевода уходит разом — это не слабая связь
+    if (!this.slow && b > SLOW_BYTES && Date.now() - (this.burstAt || 0) > 4000) {
       this.slow = true;
       log(`Live: связь не успевает, в очереди ${Math.round(b / 1024)} КБ`);
       this.h.onState?.('slow');
@@ -883,6 +1049,7 @@ export class LiveSession {
   /// секунды. Без явного признака конца потока хвост речи остаётся в буфере
   /// сервера и после размьюта склеивается с новой репликой через дыру.
   endAudioStream() {
+    this.overheard.clear();
     this.detector.reset();
     this._endOfSpeech();
   }
@@ -892,10 +1059,28 @@ export class LiveSession {
       this._heard('wait');
       // Задумался посреди фразы дольше порога и продолжил, пока ответа ещё нет, —
       // это одна реплика, и перепроверять надо её целиком.
-      const prev = this.spoken[this.spoken.length - 1];
-      if (prev && !prev.answered && Date.now() - prev.at - this.speech.reduce((n, p) => n + p.length, 0) / 16 < 1500) Object.assign(prev, { parts: [...prev.parts, ...this.speech], at: Date.now(), sentAt: 0, risky: false });
-      else this.spoken.push({ at: Date.now(), parts: this.speech, sentAt: 0, answered: false, risky: this.risky });
+      const prev = this.spoken[this.spoken.length - 1], sound = this.sound || { voiced: 0, gap: 0, pauses: 0, beats: 9 };
+      let entry;
+      if (prev && !prev.answered && Date.now() - prev.at - this.speech.reduce((n, p) => n + p.length, 0) / 16 < 1500) {
+        entry = Object.assign(prev, { parts: [...prev.parts, ...this.speech], at: Date.now(), sentAt: 0, risky: false,
+          voiced: prev.voiced + sound.voiced, pauses: prev.pauses + sound.pauses + 1, gap: Math.max(prev.gap, sound.gap, LIVE_SILENCE_MS), beats: Math.max(prev.beats, sound.beats) });
+      } else {
+        entry = { at: Date.now(), parts: this.speech, sentAt: 0, answered: false, risky: this.risky, overlap: this.overlap, ...sound };
+        this.spoken.push(entry);
+      }
       this.speech = [];
+      this.sound = null;
+      this.overlap = false;
+      if (this.detour) {
+        // Серверу реплика ушла без начала или не ушла вовсе
+        this.detour = false;
+        this.spoken = this.spoken.filter(x => x !== entry);
+        const pcm = this._pcm(this.lateHead ? { parts: [this.lateHead, ...entry.parts] } : entry);
+        this.h.onSuspect?.('', pcm, { unsure: true, voice: this.lateHead ? this.lastOut : '' });
+        this.lateHead = null;
+        this._heard(null);
+        if (!this.turnOpen) return;
+      }
     }
     if (!this.ready) {
       // Конец потока посреди накопленного звука — отметка, досылается по порядку
@@ -926,11 +1111,32 @@ export class LiveSession {
         return;
       }
       if (!talking && next.sentAt && Date.now() - next.sentAt >= LIVE_ANSWER_MS) {
+        // Сервер не расслышал ни слова: либо это не речь, либо он завис
+        if (this.useExtras && !this.turnIn.trim()) { this._checkNoise(next); return; }
         this._handOver(`ответа нет ${LIVE_ANSWER_MS / 1000} с`);
         return;
       }
     }
     this.answerTimer = setTimeout(() => this._watch(), 300);
+  }
+
+  /// Мотоцикл, музыка, ветер. Раньше каждый проезжающий байк стоил новой сессии и
+  /// карточки «Не удалось перевести» в ленте.
+  /// hung — сервер промолчал: если речь там была, он завис.
+  _checkNoise(entry, hung = true) {
+    this.spoken = this.spoken.filter(x => x !== entry);
+    this._heard(null);
+    this._watch();
+    if (entry.voiced >= 1 && entry.beats < 1.2) { log(`Live: похоже на шум, а не речь (${entry.voiced.toFixed(1)} с) — пропускаю`); return; }
+    log('Live: сервер не расслышал ни слова — проверяю по записи');
+    const ws = this.ws;
+    Promise.resolve(this.h.onSuspect('', this._pcm(entry), { unsure: true })).then(found => {
+      if (!found || !hung || this.ws !== ws || !this.shouldRun) return;
+      log('Live: речь там была — сессия зависла');
+      this.turns = 0;
+      this.resumeHandle = null;
+      this._reconnect({ counted: false });
+    });
   }
 
   _flushPending() {
@@ -960,6 +1166,7 @@ export class LiveSession {
     this.turnIn = ''; this.turnOut = ''; this.cutOff = false;
     this.inAt = 0; this.audioAt = 0;
     this.verdict = null; this.held = []; this.answerDone = false;
+    this.published = false; this.spare = null;
   }
 
   _clearTimers() {
@@ -1074,7 +1281,14 @@ export class LiveSession {
 
       // Перебили — недоигранный звук выбрасываем, но уже прозвучавшую часть перевода
       // оставляем: иначе реплика исчезает из ленты молча, как будто её не было.
-      if (sc.interrupted) { this.cutOff = true; this.held = []; this.h.onInterrupted?.(); }
+      // Готовый целиком перевод договариваем: сервер его уже отдал весь.
+      if (sc.interrupted && !(this.answerDone && this.verdict === true)) {
+        this.cutOff = true; this.held = []; this.h.onInterrupted?.();
+        // Фразу продолжили, когда перевод её начала уже пошёл. Дальше сервер ответит
+        // только на продолжение — значит, всю целиком переведём по записи.
+        const x = this.spoken[0];
+        if (x && !x.given && (this.turnOut || this.audioAt)) { x.cut = true; x.answered = false; }
+      }
       if (sc.inputTranscription?.text) {
         this._heard(this.useExtras ? 'wait' : 'speech', true);
         if (!this.inAt) this.inAt = Date.now();
@@ -1091,6 +1305,7 @@ export class LiveSession {
       }
       if (sc.generationComplete) this.answerDone = true;
       this._judge(!!(sc.generationComplete || sc.turnComplete));
+      if (sc.generationComplete) this._publish();
 
       if (sc.turnComplete && this.ws === ws) this._turnComplete();
     };
@@ -1183,9 +1398,22 @@ export class LiveSession {
         }
         return;
       }
-      const out = this.turnOut.trim();
+      // Кто-то снова говорит — поверх не лезем: сервер этот ответ сейчас прервёт сам
+      if (this.useExtras && this.turnOpen) return;
+      if (!last && /[<{\[][^>}\]]{0,40}$/.test(this.turnOut)) return;   // пометка ещё не закрыта
+      const out = withoutMarks(this.turnOut), noted = !out && this.turnOut.trim();
       const enough = words(out).join('').length >= 3;
       if (!enough && !last && this.held.length < 12) return;
+      if (this.useExtras && this.h.onSuspect && last && (noted || META.test(out))) {
+        // «<no speech detected>» вслух: переводить нечего — или не расслышала
+        const x = this._unanswered()[0];
+        log(`Live: служебная пометка вместо перевода («${this.turnOut.trim().slice(0, 40)}»)`);
+        this.verdict = false; this.held = [];
+        if (x) this._checkNoise(x, false);
+        return;
+      }
+      if (this.useExtras && !out && noted) return;   // за пометкой может идти перевод
+      if (this.useExtras && this.h.onSuspect && META.test(out)) return;   // решим, когда договорит
       if (this.h.onSuspect && notATranslation(this.turnIn.trim(), out)) {
         this._handOver(`это не перевод (${langOf(this.turnIn)} → ${langOf(out)}), не озвучиваю`);
         return;
@@ -1195,13 +1423,20 @@ export class LiveSession {
       // лица собеседника. По записи обычная модель язык различает — ей и отдаём.
       // Сессию не меняем: она исправна, а без хода разговора слышит ещё хуже.
       const entry = this._unanswered()[0];
-      if (this.h.onSuspect && entry?.risky && langOf(this.turnIn.trim()) === 'vi') {
-        log(`Live: в шуме расслышан вьетнамский — перевожу по записи (${this.heardAs})`);
-        entry.answered = true;
-        this.verdict = false;
-        this.held = [];
-        this.h.onSuspect(this.turnIn.trim(), this._pcm(entry));
-        return;
+      const heard = this.turnIn.trim();
+      if (this.h.onSuspect && entry) {
+        if (entry.overlap && sameWords(heard, this.lastOut)) {
+          log('Live: услышал собственный голос — пропускаю и во время перевода больше не слушаю');
+          this.overheard.locked = true;
+          entry.answered = true; this.verdict = false; this.held = [];
+          return;
+        }
+        const why = entry.cut ? 'фразу продолжили после паузы'
+          : twoVoices(entry, heard) ? `похоже, говорили двое (${entry.voiced.toFixed(1)} с голоса, ${heard.length} зн.)`
+            : entry.risky && langOf(heard) === 'vi' ? `в шуме расслышан вьетнамский (${this.heardAs})` : '';
+        if (why) { this._detour(entry, why); return; }
+        // Перевод звучит сразу, а запись тем временем проверяет обычная модель
+        if (maybeTwo(entry, heard)) this.h.onSuspect(heard, this._pcm(entry), { missed: langOf(heard) });
       }
       if (enough || this.held.length) {
         this.verdict = true;
@@ -1223,6 +1458,35 @@ export class LiveSession {
     this._reconnect({ counted: false });
   }
 
+  /// Ответ живой модели не озвучиваем, реплику переводим по записи; сессия остаётся.
+  /// Её собственный перевод держим про запас — вдруг второй путь недоступен.
+  _detour(entry, why) {
+    log(`Live: ${why} — перевожу по записи`);
+    entry.answered = entry.given = true;   // given — больше ни с чем не склеиваем
+    this.verdict = false;
+    this.held = [];
+    this.spare = { heard: this.turnIn.trim(), text: '' };
+    this.h.onSuspect(this.turnIn.trim(), this._pcm(entry), { spare: this.spare });
+  }
+
+  /// Перевод готов целиком — сразу в ленту. «Ход завершён» сервер шлёт, только когда
+  /// голос договорит: текст рассказа на 20 секунд появлялся через 20 секунд.
+  _publish() {
+    const heard = this.turnIn.trim(), out = withoutMarks(this.turnOut);
+    if (this.spare) this.spare.text = out;
+    if (this.published || this.verdict !== true || this.cutOff || !out) return;
+    this.published = true;
+    this.lastOut = out;
+    const entry = this.spoken[0];
+    if (this.h.onSuspect && isMixed(out) && entry) {
+      this.h.onInterrupted?.();
+      this._detour(entry, 'в переводе смешались два языка');
+      this.spare = null;
+      return;
+    }
+    this.h.onTurn?.(heard, out);
+  }
+
   _pcm(entry) {
     if (!entry) return null;
     const pcm = new Int16Array(entry.parts.reduce((n, p) => n + p.length, 0));
@@ -1233,25 +1497,39 @@ export class LiveSession {
 
   _turnComplete() {
     if (this.verdict === false) {
+      if (this.spare) this.spare.text = withoutMarks(this.turnOut);
       if (this.spoken[0]?.answered) this.spoken.shift();
       this._resetTurn();
       return;
     }
+    if (this.cutOff && this.useExtras && this.spoken.length) {
+      // Прерван продолжением фразы: реплика ещё ждёт ответа, расслышанное пригодится
+      const heard = this.turnIn;
+      this._resetTurn();
+      this.turnIn = heard.trim() && heard.trim() + ' ';
+      return;
+    }
+    const published = this.published, sounded = this.verdict === true && this.audioAt;
     const transcript = this.turnIn.trim();
     // Оборванную реплику помечаем многоточием — видно, что фраза не целиком.
-    const out = this.turnOut.trim();
+    const out = withoutMarks(this.turnOut);
     const translation = out + (this.cutOff && out ? '…' : '');
     const delay = this.inAt && this.audioAt ? `, звук через ${((this.audioAt - this.inAt) / 1000).toFixed(1)} с` : '';
     const cut = this.cutOff ? ', перебито' : '';
     const pcm = this._pcm(this.spoken[0]);
-    if (out || !this.cutOff) this.spoken.shift();   // перебитый без ответа ход — реплика ещё ждёт
+    if (out || transcript) this.spoken.shift();   // пустой ход — реплика ещё ждёт ответа
     this._resetTurn();
     if (translation) {
       this.turns++;
       this.connTurns++;
       this.attempts = 0;
       log(`Live: ход ${this.turns}/${MAX_TURNS_PER_SESSION}: вход ${langOf(transcript)} ${transcript.length} зн. → ${langOf(translation)} ${translation.length} зн.${delay}${cut}${this.heardAs ? ` (${this.heardAs})` : ''}`);
-      this.h.onTurn?.(transcript, translation);
+      this.lastOut = translation;
+      if (!published) this.h.onTurn?.(transcript, translation);
+    } else if (transcript && sounded) {
+      // Голос пришёл, а текст к нему — нет: перевод прозвучал, в ленту добавим молча
+      log('Live: перевод прозвучал без текста — добавляю текст в ленту');
+      this.h.onSuspect?.(transcript, pcm, { mute: true });
     } else if (transcript) {
       log(`Live: вход ${langOf(transcript)} ${transcript.length} зн., перевода нет${cut}`);
       this.h.onSilentTurn?.(transcript, pcm);
@@ -1301,6 +1579,8 @@ export class LiveSession {
     this.spoken = this.spoken.filter(x => !x.answered && !x.sentAt);
     if (!lost.length && (heard || this.turnOut)) log('Live: реплика оборвана переподключением');
     const spoke = this.verdict === true;
+    // Начало недоговорённой фразы ушло в прошлую сессию — новой достался бы один хвост
+    if (this.speech.length && this.turnOpen) this._dropOpen();
     this._resetTurn();
     this.setupOk = false;
     if (lost.length) for (const x of lost) this.h.onSuspect?.(lost.length === 1 ? heard : '', this._pcm(x));
