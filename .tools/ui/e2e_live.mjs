@@ -27,7 +27,7 @@ const server = http.createServer((q, r) => {
   r.writeHead(200, { 'Content-Type': TYPES[path.extname(f)] || 'application/octet-stream', 'Cache-Control': 'no-store' }); r.end(fs.readFileSync(f));
 }).listen(0, '127.0.0.1');
 await new Promise(r => server.once('listening', r));
-const URL_ = `http://localhost:${server.address().port}/`;
+const URL_ = process.env.CHAO_URL || `http://localhost:${server.address().port}/`;   // CHAO_URL — проверить выложенный сайт
 
 const chrome = spawn('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', ['--headless=new', '--remote-debugging-port=0', `--user-data-dir=${tmp}/profile`, '--no-first-run', '--window-size=414,896', '--mute-audio',
   '--autoplay-policy=no-user-gesture-required', 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
@@ -67,14 +67,15 @@ if (BREAK) await send('Page.addScriptToEvaluateOnNewDocument', { source: `(() =>
     f({ data: JSON.stringify(m) }); }; } };
 })();` });
 await send('Page.navigate', { url: URL_ }); await sleep(1200);
-await ev(`localStorage.setItem('chao.key', ${JSON.stringify(KEY)}); location.reload()`); await sleep(2500);
+await ev(`localStorage.setItem('chao.key', ${JSON.stringify(KEY)}); location.reload()`); await sleep(process.env.CHAO_URL ? 6000 : 2500);
 await ev(`window.__said = []; { const s = speechSynthesis.speak.bind(speechSynthesis); speechSynthesis.speak = (u) => { if (u.text.trim()) window.__said.push(u.lang + ': ' + u.text); s(u); }; } window.__bed = ${JSON.stringify(b64(street(noise(16000 * 6), 'bed', CAFE)))}; 0`);
 await ev(`document.getElementById('liveBtn').click()`);
 const status = [], count = () => ev(`((x) => (x?.messages || x || []).length)(JSON.parse(localStorage.getItem('chao.current') || 'null'))`);
 const look = async () => { const s = await ev(`document.getElementById('statusLine').classList.contains('hidden') ? '' : document.getElementById('statusText').textContent`); if (s !== status.at(-1)) status.push(s); return s; };
 const until = async (f, ms) => { const t = Date.now(); while (Date.now() - t < ms) { const s = await look(); if (await f(s)) return true; await sleep(100); } return false; };
 const idle = async () => { await until((s) => /^(слушаю|шумно)/.test(s), 15000); };
-await idle(); await sleep(3200);   // фон микрофона приложение узнаёт за 3 с
+await idle(); if (!status.some(x => /^слушаю/.test(x))) { console.log('ПРОВАЛ волна не включилась:', status.join(' | '), '\n', journal.slice(-8).join('\n '), errors.join('\n ')); finish(1); await sleep(5000); }
+await sleep(3200);   // фон микрофона приложение узнаёт за 3 с
 for (const id of ids) {
   const had = await count(), a = utterance(id);
   await ev(`window.__say(${JSON.stringify(b64(CAFE ? a.map(x => x * 0.45) : a))}); 0`);
