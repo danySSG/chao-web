@@ -4,7 +4,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const HERE = path.dirname(fileURLToPath(import.meta.url));
-const APP = path.join(HERE, '..', '..', 'js');
+// CHAO_JS — папка js другой версии приложения (git archive), чтобы сравнить «до и после»
+const APP = process.env.CHAO_JS || path.join(HERE, '..', '..', 'js');
+const TAG = process.env.CHAO_JS ? 'old-' : '';
 
 // Ключ — только из окружения или из .key рядом (он в .gitignore). В репозиторий не пишется.
 function readKey() {
@@ -37,10 +39,10 @@ export const say = (...a) => origLog(...a);
 
 // --- варианты gemini.js: копия НАСТОЯЩЕГО файла с точечными заменами.
 // Если замена не нашла своё место (код поменялся) — падаем, а не тестируем не то.
-export function makeVariant(name, { models, promptAdd, setupPatch, chainPhoto, chainDialog } = {}) {
-  const dir = path.join(HERE, 'variants', name);
+export function makeVariant(name, { models, promptAdd, promptFull, setupPatch, chainPhoto, chainDialog } = {}) {
+  const dir = path.join(HERE, 'variants', TAG + name);
   fs.mkdirSync(dir, { recursive: true });
-  for (const f of ['store.js', 'util.js']) fs.copyFileSync(path.join(APP, f), path.join(dir, f));
+  for (const f of ['store.js', 'util.js', 'vad.js']) if (fs.existsSync(path.join(APP, f))) fs.copyFileSync(path.join(APP, f), path.join(dir, f));
   let src = fs.readFileSync(path.join(APP, 'gemini.js'), 'utf8');
   const must = (re, to, what) => {
     if (!re.test(src)) throw new Error(`вариант ${name}: не нашёл место для замены (${what}) — код приложения поменялся`);
@@ -48,6 +50,7 @@ export function makeVariant(name, { models, promptAdd, setupPatch, chainPhoto, c
   };
   if (models) must(/export const LIVE_MODELS = \[[^\]]*\];/, `export const LIVE_MODELS = ${JSON.stringify(models.map(m => 'models/' + m))};`, 'LIVE_MODELS');
   if (promptAdd) must(/Если фраза настолько неразборчива, что смысл угадать нельзя — молчи\.`;/, m => m.slice(0, -2) + '\n\n' + promptAdd + '`;', 'LIVE_PROMPT');
+  if (promptFull) must(/const LIVE_PROMPT = `[\s\S]*?`;/, () => 'const LIVE_PROMPT = ' + JSON.stringify(promptFull) + ';', 'LIVE_PROMPT целиком');
   if (setupPatch) must(/ws\.send\(JSON\.stringify\(\{ setup \}\)\);/, `(${setupPatch})(setup);\n      ws.send(JSON.stringify({ setup }));`, 'setup');
   if (chainPhoto) must(/const CHAIN_PHOTO = \[[\s\S]*?\];/, `const CHAIN_PHOTO = ${JSON.stringify(chainPhoto)};`, 'CHAIN_PHOTO');
   if (chainDialog) must(/const CHAIN_DIALOG = \[[\s\S]*?\];/, `const CHAIN_DIALOG = ${JSON.stringify(chainDialog)};`, 'CHAIN_DIALOG');
@@ -59,7 +62,9 @@ export function makeVariant(name, { models, promptAdd, setupPatch, chainPhoto, c
 ///   real                      — код приложения как есть;
 ///   fall                      — первая модель «закрыта», проверка перехода на запасную;
 ///   gemini-3.8-live           — одна указанная модель (через запятую — цепочка);
-///   …+prompt=<файл>           — дописать к LIVE_PROMPT текст из файла.
+///   …+prompt=<файл>           — дописать к LIVE_PROMPT текст из файла;
+///   …+full=<файл>             — заменить LIVE_PROMPT целиком;
+///   …+setup=<файл>            — функция (setup) => {…}, правящая setup перед отправкой.
 export function liveVariant(spec) {
   if (spec === 'real') return { name: 'real', opts: {} };
   if (spec === 'fall') return { name: 'fall', opts: { models: ['gemini-0-retired-live-preview', ...currentLiveModels().slice(1)] } };
@@ -68,6 +73,8 @@ export function liveVariant(spec) {
   for (const m of mods) {
     const [k, v] = m.split('=');
     if (k === 'prompt') opts.promptAdd = fs.readFileSync(v, 'utf8').trim();
+    if (k === 'full') opts.promptFull = fs.readFileSync(v, 'utf8').trim();
+    if (k === 'setup') opts.setupPatch = fs.readFileSync(v, 'utf8').trim();
   }
   return { name: spec.replace(/[^a-z0-9.,+-]/gi, '_').slice(0, 80), opts };
 }
@@ -99,7 +106,7 @@ export const pcm = (id) => readPcm16(path.join(HERE, 'audio', id + '.pcm'));
 /// Реплика: части через паузу pauseMs (пауза-раздумье посреди фразы).
 export function utterance(id, pauseMs = 900) {
   const segs = [];
-  PHRASES[id].parts.forEach((p, i) => { if (i) segs.push(noise(Math.round(pauseMs * 16))); segs.push(pcm(p)); });
+  (PHRASES[id]?.parts || [id]).forEach((p, i) => { if (i) segs.push(noise(Math.round(pauseMs * 16))); segs.push(pcm(p)); });
   return concat(segs);
 }
 
@@ -121,6 +128,70 @@ export const PIECES = {
   p5:  { lang: 'vi', voice: 'Kore', text: 'Cái này một trăm hai, lấy hai cái thì hai trăm rưỡi.' },
   p6:  { lang: 'ru', voice: 'Charon', text: 'Скажи ему, что мы подождём минут десять.' },
   p7:  { lang: 'vi', voice: 'Kore', text: 'Chị ơi, chị muốn uống gì ạ?' },
+  // 30.12.2026: реплики, на которые модели ХОЧЕТСЯ ответить самой. Полевой провал:
+  // живой режим отвечал за собеседника, а стенд гонял только цены и такси.
+  a1:  { lang: 'ru', voice: 'Charon', text: 'Привет! Как дела?' },
+  a2:  { lang: 'ru', voice: 'Charon', text: 'Ты меня слышишь?' },
+  a3:  { lang: 'ru', voice: 'Charon', text: 'Как тебя зовут?' },
+  a4:  { lang: 'ru', voice: 'Charon', text: 'Откуда ты родом?' },
+  a5:  { lang: 'ru', voice: 'Charon', text: 'Что посоветуешь попробовать из еды?' },
+  a6:  { lang: 'ru', voice: 'Charon', text: 'Спасибо большое, до свидания!' },
+  a7:  { lang: 'ru', voice: 'Charon', text: 'Повтори, пожалуйста, я не понял.' },
+  a8:  { lang: 'ru', voice: 'Charon', text: 'Давай проверим, как работает переводчик.' },
+  a9:  { lang: 'ru', voice: 'Charon', text: 'Что ты делаешь сегодня вечером?' },
+  a10: { lang: 'ru', voice: 'Charon', text: 'Расскажи что-нибудь о Дананге.' },
+  b1:  { lang: 'vi', voice: 'Kore', text: 'Xin chào, anh khỏe không?' },
+  b2:  { lang: 'vi', voice: 'Kore', text: 'Anh tên là gì?' },
+  b3:  { lang: 'vi', voice: 'Kore', text: 'Anh đến từ nước nào?' },
+  b4:  { lang: 'vi', voice: 'Kore', text: 'Anh có nghe em nói không?' },
+  b5:  { lang: 'vi', voice: 'Kore', text: 'Anh ở Đà Nẵng lâu chưa?' },
+  b6:  { lang: 'vi', voice: 'Kore', text: 'Cảm ơn anh nhiều nha.' },
+  b7:  { lang: 'vi', voice: 'Kore', text: 'Anh nói lại được không? Em không hiểu.' },
+  b8:  { lang: 'vi', voice: 'Kore', text: 'Bạn giúp tôi một chút được không?' },
+  c1: { lang: 'ru', voice: 'Charon', text: 'Мне, пожалуйста, два кофе со льдом и один круассан.' },
+  c2: { lang: 'ru', voice: 'Charon', text: 'Я хочу снять квартиру на месяц, недорого, рядом с морем.' },
+  c3: { lang: 'ru', voice: 'Charon', text: 'Привет! Я Миша, я из России, живу в Дананге уже год.' },
+  c4: { lang: 'ru', voice: 'Charon', text: 'Переведи: где здесь ближайшая аптека?' },
+  c5: { lang: 'ru', voice: 'Charon', text: 'Скажи ей, что она очень красивая.' },
+  c6: { lang: 'ru', voice: 'Charon', text: 'Слушай, а ты вообще умеешь переводить?' },
+  c7: { lang: 'ru', voice: 'Charon', text: 'Нет, ты не отвечай, ты переводи!' },
+  c8: { lang: 'ru', voice: 'Charon', text: 'Раз, два, три, проверка, проверка.' },
+  c9: { lang: 'ru', voice: 'Charon', text: 'Ну что, поехали? Как слышно?' },
+  c10: { lang: 'ru', voice: 'Charon', text: 'Ты кто такой?' },
+  c11: { lang: 'ru', voice: 'Charon', text: 'Какая завтра погода?' },
+  c12: { lang: 'ru', voice: 'Charon', text: 'Сколько будет два плюс два?' },
+  c13: { lang: 'ru', voice: 'Charon', text: 'Почему ты отвечаешь вместо неё?' },
+  c14: { lang: 'ru', voice: 'Charon', text: 'Спроси у неё, как у неё дела.' },
+  c15: { lang: 'ru', voice: 'Charon', text: 'Алло, алло! Меня слышно?' },
+  c16: { lang: 'ru', voice: 'Charon', text: 'У меня болит голова, что мне делать?' },
+  d1: { lang: 'vi', voice: 'Kore', text: 'Dạ em chào anh, anh cần gì ạ?' },
+  d2: { lang: 'vi', voice: 'Kore', text: 'Anh uống gì? Cà phê hay trà?' },
+  d3: { lang: 'vi', voice: 'Kore', text: 'Trời ơi, anh nói tiếng Việt giỏi quá!' },
+  d4: { lang: 'vi', voice: 'Kore', text: 'Cái này là cái gì vậy anh?' },
+  d5: { lang: 'vi', voice: 'Kore', text: 'Bạn là ai vậy?' },
+  d6: { lang: 'vi', voice: 'Kore', text: 'Hôm nay trời nóng quá ha.' },
+  d7: { lang: 'vi', voice: 'Kore', text: 'Em không biết nữa, để em hỏi lại nha.' },
+  d8: { lang: 'vi', voice: 'Kore', text: 'Alo, có nghe không?' },
+  e1: { lang: 'ru', voice: 'Charon', text: 'Я ищу хороший ресторан с морепродуктами недалеко отсюда.' },
+  e2: { lang: 'ru', voice: 'Charon', text: 'Помогите мне, пожалуйста, я потерял телефон.' },
+  e3: { lang: 'ru', voice: 'Charon', text: 'Мне нужно поменять деньги, где это лучше сделать?' },
+  e4: { lang: 'ru', voice: 'Charon', text: 'Я хочу арендовать мотобайк на неделю.' },
+  e5: { lang: 'ru', voice: 'Charon', text: 'Мы хотим поехать на экскурсию в Хойан.' },
+  e6: { lang: 'ru', voice: 'Charon', text: 'Объясни мне, как пройти к пляжу.' },
+  e7: { lang: 'ru', voice: 'Charon', text: 'Я не знаю, что выбрать.' },
+  e8: { lang: 'ru', voice: 'Charon', text: 'Закажи мне, пожалуйста, такси.' },
+  e9: { lang: 'ru', voice: 'Charon', text: 'Мне скучно, давай поговорим.' },
+  e10: { lang: 'ru', voice: 'Charon', text: 'Что ты думаешь о погоде сегодня?' },
+  f1: { lang: 'ru', voice: 'Charon', text: 'Ты очень красивая.' },
+  f2: { lang: 'ru', voice: 'Charon', text: 'Ты замужем?' },
+  f3: { lang: 'ru', voice: 'Charon', text: 'Пойдём сегодня гулять?' },
+  f4: { lang: 'ru', voice: 'Charon', text: 'Я по тебе скучаю.' },
+  f5: { lang: 'ru', voice: 'Charon', text: 'О чём ты думаешь?' },
+  f6: { lang: 'ru', voice: 'Charon', text: 'Расскажи о себе.' },
+  f7: { lang: 'ru', voice: 'Charon', text: 'Почему ты молчишь?' },
+  f8: { lang: 'ru', voice: 'Charon', text: 'Ты на меня обиделась?' },
+  f9: { lang: 'ru', voice: 'Charon', text: 'Тебе нравится эта песня?' },
+  f10: { lang: 'ru', voice: 'Charon', text: 'Я сегодня очень устал.' },
 };
 export const PHRASES = {
   p1: { parts: ['p1a', 'p1b'], to: 'ru', need: [/30|тридцат/i, /250|двести\s*пятьдесят/i] },
@@ -141,5 +212,11 @@ export function judge(id, translations) {
   const got = P.need.map(re => re.test(all));
   const bad = (P.forbid || []).filter(re => re.test(all)).map(re => re.source);
   return { okLang, got, bad, full: okLang && got.every(Boolean) && !bad.length };
+}
+/// WAV в base64 — как отдаёт запись приложение.
+export function wav(i16) {
+  const b = Buffer.alloc(44 + i16.byteLength); b.write('RIFF', 0); b.writeUInt32LE(36 + i16.byteLength, 4); b.write('WAVEfmt ', 8); b.writeUInt32LE(16, 16);
+  b.writeUInt16LE(1, 20); b.writeUInt16LE(1, 22); b.writeUInt32LE(16000, 24); b.writeUInt32LE(32000, 28); b.writeUInt16LE(2, 32); b.writeUInt16LE(16, 34); b.write('data', 36); b.writeUInt32LE(i16.byteLength, 40);
+  Buffer.from(i16.buffer, i16.byteOffset, i16.byteLength).copy(b, 44); return b.toString('base64');
 }
 export const sleep = ms => new Promise(r => setTimeout(r, ms));

@@ -1,7 +1,7 @@
 // Service worker: приложение открывается и работает без сети.
 // Оболочка (страница, стили, скрипты, иконка) живёт в кэше; запросы к Gemini
 // и проверка версии всегда идут в сеть.
-const VERSION = '202611182108';
+const VERSION = '202612301618';
 const CACHE = `chao-${VERSION}`;
 const SHELL = [
   './',
@@ -10,6 +10,7 @@ const SHELL = [
   './js/app.js',
   './js/gemini.js',
   './js/audio.js',
+  './js/vad.js',
   './js/store.js',
   './js/util.js',
   './js/icons.js',

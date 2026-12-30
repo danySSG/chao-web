@@ -1,6 +1,6 @@
 // Аудио: микрофон (стрим для Live и запись фразы), проигрывание ответа модели, TTS.
 
-import { bytesToBase64, base64ToBytes, log } from './util.js?v=202611182108';
+import { bytesToBase64, base64ToBytes, log } from './util.js?v=202612301618';
 
 const IN_RATE = 16000;
 const OUT_RATE = 24000;
@@ -199,7 +199,7 @@ export class Microphone {
   }
 }
 
-function wavFromPCM16(pcm, rate) {
+export function wavFromPCM16(pcm, rate = IN_RATE) {
   const bytes = new Uint8Array(44 + pcm.byteLength);
   const view = new DataView(bytes.buffer);
   const str = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };

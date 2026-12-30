@@ -2,7 +2,7 @@
 // Звук уходит в реальном темпе чанками по 100 мс (иначе детектор речи ведёт себя
 // не как в жизни); пока «звучит» ответ модели, микрофон заглушён и серверу
 // уходит audioStreamEnd — ровно как refreshMicMute в app.js.
-import { LOGS, noise, concat, b64, sleep } from './common.mjs';
+import { LOGS, noise, concat, b64, sleep, wav } from './common.mjs';
 
 const CH = 1600; // 100 мс при 16 кГц
 
@@ -10,6 +10,15 @@ export async function openSession(mod) {
   const st = { ready: false, errs: [], turns: [], playEnd: 0, speaking: false, muted: false, lastMsg: Date.now(), firstAudioAt: null, logFrom: LOGS.length };
   const live = new mod.LiveSession({
     onTurn: (t, tr) => st.turns.push({ t, tr, at: Date.now() }),
+    // как repairTurn в app.js: не перевод — перевести запись обычным путём
+    onSuspect: async (t, pcm) => {
+      st.suspects = (st.suspects || 0) + 1; st.lastMsg = Date.now() + 8000;
+      st.busy = (st.busy || 0) + 1;
+      const tag = st.tag, t0 = Date.now();   // на какую реплику это ответ
+      try { const r = pcm ? await mod.gemini.translateAudio(wav(pcm), '', 'again') : await mod.gemini.translateText(t); st.turns.push({ t: `перепроверка${pcm ? ' записи' : ''}: ${r.transcript}`, tr: r.translation, at: Date.now(), re: true, tag, sec: (Date.now() - t0) / 1000 }); }
+      catch (e) { st.turns.push({ t: 'перепроверка не вышла: ' + e.message, tr: '', at: Date.now(), re: true, tag, sec: (Date.now() - t0) / 1000 }); }
+      st.lastMsg = Date.now(); st.busy--;
+    },
     onAudio: (d) => {
       st.lastMsg = Date.now();
       if (st.firstAudioAt === null) st.firstAudioAt = Date.now();
@@ -38,8 +47,8 @@ export async function openSession(mod) {
       const due = Math.floor((now - start) / 100);
       while (i < due) {
         const off = i * CH;
-        let ch = off < speech.length ? speech.slice(off, off + CH) : noise(CH);
-        if (ch.length < CH) ch = concat([ch, noise(CH - ch.length)]);
+        let ch = off < speech.length ? speech.slice(off, off + CH) : (st.fill ? st.fill(CH) : noise(CH));
+        if (ch.length < CH) ch = concat([ch, st.fill ? st.fill(CH - ch.length) : noise(CH - ch.length)]);
         if (!st.muted) live.sendAudio(b64(ch));
         i++;
       }
